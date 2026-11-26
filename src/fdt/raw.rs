@@ -157,6 +157,15 @@ impl RawFdtEvent {
         }
     }
 
+    pub(crate) const fn tag(self) -> u32 {
+        match self {
+            Self::BeginNode(_) => FDT_BEGIN_NODE,
+            Self::Property(_) => FDT_PROP,
+            Self::EndNode(_) => FDT_END_NODE,
+            Self::End(_) => FDT_END,
+        }
+    }
+
     pub(crate) fn next_offset(self) -> usize {
         match self {
             Self::BeginNode(n) => n.next_offset(),
@@ -323,7 +332,7 @@ impl RawTokenCursor {
         match self.next(fdt)? {
             RawFdtEvent::BeginNode(node) => Ok(node),
             other => Err(FdtParseError::new(
-                FdtErrorKind::BadToken(FDT_BEGIN_NODE),
+                FdtErrorKind::BadToken(other.tag()),
                 other.offset(),
             )),
         }
@@ -364,13 +373,9 @@ impl RawTokenCursor {
         match self.peek(fdt)? {
             RawFdtEvent::BeginNode(child) => Ok(Some(child)),
             RawFdtEvent::EndNode(_) => Ok(None),
-            RawFdtEvent::Property(p) => Err(FdtParseError::new(
-                FdtErrorKind::BadToken(FDT_PROP),
-                p.offset(),
-            )),
-            RawFdtEvent::End(off) => Err(FdtParseError::new(
-                FdtErrorKind::BadToken(FDT_END),
-                off as usize,
+            other => Err(FdtParseError::new(
+                FdtErrorKind::BadToken(other.tag()),
+                other.offset(),
             )),
         }
     }

@@ -240,6 +240,18 @@ pub(crate) enum FdtToken {
     End,
 }
 
+impl FdtToken {
+    pub(crate) const fn tag(self) -> u32 {
+        match self {
+            Self::BeginNode => FDT_BEGIN_NODE,
+            Self::EndNode => FDT_END_NODE,
+            Self::Prop => FDT_PROP,
+            Self::Nop => FDT_NOP,
+            Self::End => FDT_END,
+        }
+    }
+}
+
 impl TryFrom<u32> for FdtToken {
     type Error = u32;
 
@@ -526,22 +538,28 @@ impl<'a> Fdt<'a> {
         // Validate structure block
         let offset = header.off_dt_struct() as usize;
         // Check root node
-        if self.read_token(offset)? != FdtToken::BeginNode {
-            return Err(FdtParseError::new(
-                FdtErrorKind::BadToken(FDT_BEGIN_NODE),
-                offset,
-            ));
+        match self.read_token(offset)? {
+            FdtToken::BeginNode => {}
+            token => {
+                return Err(FdtParseError::new(
+                    FdtErrorKind::BadToken(token.tag()),
+                    offset,
+                ));
+            }
         }
 
         let end_offset =
             self.validate_structure(offset, options.strict_name_length, options.max_depth)?;
 
         // Check FDT_END
-        if self.read_token(end_offset)? != FdtToken::End {
-            return Err(FdtParseError::new(
-                FdtErrorKind::BadToken(FDT_END),
-                end_offset,
-            ));
+        match self.read_token(end_offset)? {
+            FdtToken::End => {}
+            token => {
+                return Err(FdtParseError::new(
+                    FdtErrorKind::BadToken(token.tag()),
+                    end_offset,
+                ));
+            }
         }
 
         // Validate that the entire structure block fits within what the header
