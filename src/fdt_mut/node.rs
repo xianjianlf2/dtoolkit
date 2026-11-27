@@ -12,7 +12,6 @@ use core::fmt::{Display, Formatter};
 use zerocopy::IntoBytes;
 
 use crate::error::FdtMutError;
-use crate::fdt::node::InnerChildIter;
 use crate::fdt::node::private::FdtChildIter;
 use crate::fdt::property::FdtPropIter;
 use crate::fdt::raw::{RawProperty, RawTokenCursor};
@@ -30,7 +29,7 @@ use crate::{Node, ToPropertyValue, Tree};
 #[derive(Debug)]
 pub struct FdtNodeMut<'a, B: FdtBuffer> {
     pub(crate) data: &'a mut FdtMut<B>,
-    pub(crate) offset: usize,
+    pub(crate) offset: u32,
     pub(crate) parent_address_space: AddressSpaceProperties,
 }
 
@@ -44,7 +43,8 @@ impl<B: FdtBuffer> FdtNodeMut<'_, B> {
     /// section.
     fn find_raw_property(&self, name: &str) -> PropSearch {
         let fdt = self.data.as_read_only();
-        let mut cursor = RawTokenCursor::node_body(fdt, self.offset).expect("Fdt should be valid");
+        let mut cursor =
+            RawTokenCursor::node_body(fdt, self.offset as usize).expect("Fdt should be valid");
         while let Some(prop) = cursor.next_property(fdt).expect("Fdt should be valid") {
             if prop.name(fdt) == name {
                 return PropSearch::Found(prop);
@@ -236,11 +236,9 @@ impl<B: FdtBuffer> FdtNodeMut<'_, B> {
 
         let node = self.as_read_only();
         let parent_address_space = node.address_space();
-        let insert_offset = node
-            .fdt
-            .next_sibling_offset(self.offset)
-            .expect("Fdt should be valid")
-            - FDT_TAGSIZE;
+        let mut cursor = RawTokenCursor::from_u32(self.offset);
+        cursor.skip_node(node.fdt).expect("Fdt should be valid");
+        let insert_offset = cursor.offset() - FDT_TAGSIZE;
 
         let required_space = (name.len() + 1).next_multiple_of(FDT_TAGSIZE) + 2 * FDT_TAGSIZE;
         self.data
@@ -260,7 +258,7 @@ impl<B: FdtBuffer> FdtNodeMut<'_, B> {
             .expect("slot is large enough");
 
         Ok(FdtNodeMut {
-            offset: insert_offset,
+            offset: u32::try_from(insert_offset).expect("offset fits in u32"),
             parent_address_space,
             data: self.data,
         })
@@ -336,31 +334,31 @@ impl<B: FdtBuffer> FdtNodeMut<'_, B> {
     /// is not valid.
     pub fn remove(self) -> Result<(), FdtMutError> {
         let fdt = self.data.as_read_only();
-        let start = self.offset;
-        if start == fdt.root().offset {
+        if self.offset == fdt.root().offset {
             return Err(FdtMutError::RemoveRootNode);
         }
-        let end = fdt
-            .next_sibling_offset(self.offset)
-            .expect("Fdt should be valid");
+        let mut cursor = RawTokenCursor::from_u32(self.offset);
+        cursor.skip_node(fdt).expect("Fdt should be valid");
 
-        self.data.replace_with_nops(start, end);
+        self.data
+            .replace_with_nops(self.offset as usize, cursor.offset());
         Ok(())
     }
 
     /// Returns a mutable iterator over the properties of this node.
     pub fn properties_mut(&mut self) -> FdtPropMutIter<'_, B> {
-        FdtPropMutIter::new(self.data, self.offset)
+        FdtPropMutIter::new(self.data, self.offset as usize)
     }
 
     /// Returns a mutable iterator over the children of this node.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the [`FdtMut`] structure was constructed using an
+    /// `*_unchecked` constructor and the FDT is not valid.
     pub fn children_mut(&mut self) -> private::FdtChildMutIter<'_, B> {
         let address_space = self.as_read_only().address_space();
-        private::FdtChildMutIter {
-            inner: InnerChildIter::new(self.offset),
-            parent_address_space: address_space,
-            data: self.data,
-        }
+        private::FdtChildMutIter::new(self.data, self.offset, address_space)
     }
 
     /// Returns a read only view of this node.
@@ -401,7 +399,7 @@ impl<B: FdtBuffer> Display for FdtNodeMut<'_, B> {
 }
 
 pub(crate) mod private {
-    use crate::fdt::node::InnerChildIter;
+    use crate::fdt::raw::{CursorState, RawTokenCursor};
     use crate::fdt_mut::buffer::FdtBuffer;
     use crate::fdt_mut::{FdtMut, FdtNodeMut};
     use crate::standard::AddressSpaceProperties;
@@ -409,12 +407,24 @@ pub(crate) mod private {
     /// A mutable iterator over the children of a device tree node.
     #[derive(Debug)]
     pub struct FdtChildMutIter<'a, B: FdtBuffer> {
-        pub(crate) data: &'a mut FdtMut<B>,
-        pub(crate) parent_address_space: AddressSpaceProperties,
-        pub(crate) inner: InnerChildIter,
+        data: &'a mut FdtMut<B>,
+        parent_address_space: AddressSpaceProperties,
+        state: CursorState,
     }
 
-    impl<B: FdtBuffer> FdtChildMutIter<'_, B> {
+    impl<'a, B: FdtBuffer> FdtChildMutIter<'a, B> {
+        pub(super) const fn new(
+            data: &'a mut FdtMut<B>,
+            parent_offset: u32,
+            parent_address_space: AddressSpaceProperties,
+        ) -> Self {
+            Self {
+                data,
+                parent_address_space,
+                state: CursorState::Start(parent_offset),
+            }
+        }
+
         /// Returns the next mutable child.
         ///
         /// # Panics
@@ -422,9 +432,16 @@ pub(crate) mod private {
         /// Panics if the underlying device tree data is invalid.
         pub fn next(&mut self) -> Option<FdtNodeMut<'_, B>> {
             let fdt = self.data.as_read_only();
-            let node_offset = self.inner.next(fdt)?;
+            let offset = self.state.step(
+                |parent| RawTokenCursor::node_children(fdt, parent),
+                |c| c.advance_past_yielded(fdt, |c| c.skip_node(fdt)),
+                |c| {
+                    Ok(c.peek_child(fdt)?
+                        .map(|n| (n.offset_u32(), RawTokenCursor::from_u32(n.offset_u32()))))
+                },
+            )?;
             Some(FdtNodeMut {
-                offset: node_offset,
+                offset,
                 parent_address_space: self.parent_address_space,
                 data: self.data,
             })

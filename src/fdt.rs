@@ -259,8 +259,7 @@ impl<'a> Tree<'a> for Fdt<'a> {
     type Node = FdtNode<'a>;
 
     fn root(self) -> FdtNode<'a> {
-        let offset = self.header().off_dt_struct() as usize;
-        FdtNode::new(self, offset)
+        FdtNode::new(self, self.header().off_dt_struct())
     }
 }
 
@@ -889,23 +888,6 @@ impl<'a> Fdt<'a> {
             }
             offset += 1;
         }
-    }
-
-    pub(crate) fn next_sibling_offset(self, offset: usize) -> Result<usize, FdtParseError> {
-        RawSubtreeCursor::new(offset).end_offset(self)
-    }
-
-    pub(crate) fn next_property_offset(self, offset: usize) -> Result<usize, FdtParseError> {
-        let (header, _) = FdtPropertyHeader::ref_from_prefix(self.data_at_offset(offset)?)
-            .map_err(|_e| FdtParseError::new(FdtErrorKind::InvalidLength, offset))?;
-
-        let len = header.len() as usize;
-        let prop_offset = offset + size_of::<FdtPropertyHeader>();
-        if len > self.data.len() - prop_offset {
-            return Err(FdtParseError::new(FdtErrorKind::InvalidLength, prop_offset));
-        }
-
-        Ok(Self::align_tag_offset(prop_offset + len))
     }
 
     pub(crate) fn data_at_offset(&self, offset: usize) -> Result<&[u8], FdtParseError> {

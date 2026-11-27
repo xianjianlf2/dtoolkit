@@ -35,6 +35,10 @@ impl RawBeginNode {
         self.offset as usize
     }
 
+    pub(crate) const fn offset_u32(self) -> u32 {
+        self.offset
+    }
+
     pub(crate) const fn name_offset(self) -> usize {
         self.offset as usize + FDT_TAGSIZE
     }
@@ -184,10 +188,21 @@ impl RawTokenCursor {
         }
     }
 
+    pub(crate) const fn from_u32(offset: u32) -> Self {
+        Self { offset }
+    }
+
     /// Starts right after the `FDT_BEGIN_NODE` tag and name at `node_offset`.
     pub(crate) fn node_body(fdt: Fdt<'_>, node_offset: usize) -> Result<Self, FdtParseError> {
         let mut cursor = Self::new(node_offset);
         cursor.enter_node(fdt)?;
+        Ok(cursor)
+    }
+
+    /// Starts at the first child (or `FDT_END_NODE`) of `parent_offset`.
+    pub(crate) fn node_children(fdt: Fdt<'_>, parent_offset: usize) -> Result<Self, FdtParseError> {
+        let mut cursor = Self::node_body(fdt, parent_offset)?;
+        cursor.skip_properties(fdt)?;
         Ok(cursor)
     }
 
@@ -343,6 +358,36 @@ impl RawTokenCursor {
         }
         Ok(prop)
     }
+
+    /// Peeks the next child node, returning `None` at `FDT_END_NODE`.
+    pub(crate) fn peek_child(self, fdt: Fdt<'_>) -> Result<Option<RawBeginNode>, FdtParseError> {
+        match self.peek(fdt)? {
+            RawFdtEvent::BeginNode(child) => Ok(Some(child)),
+            RawFdtEvent::EndNode(_) => Ok(None),
+            RawFdtEvent::Property(p) => Err(FdtParseError::new(
+                FdtErrorKind::BadToken(FDT_PROP),
+                p.offset(),
+            )),
+            RawFdtEvent::End(off) => Err(FdtParseError::new(
+                FdtErrorKind::BadToken(FDT_END),
+                off as usize,
+            )),
+        }
+    }
+
+    /// Skips consecutive `FDT_PROP` (and `NOP`) tokens.
+    pub(crate) fn skip_properties(&mut self, fdt: Fdt<'_>) -> Result<(), FdtParseError> {
+        while self.next_property(fdt)?.is_some() {}
+        Ok(())
+    }
+
+    /// Skips the node subtree at `self.offset`, stopping after its matching
+    /// `FDT_END_NODE`.
+    pub(crate) fn skip_node(&mut self, fdt: Fdt<'_>) -> Result<(), FdtParseError> {
+        let end = RawSubtreeCursor::from_u32(self.offset).end_offset(fdt)?;
+        self.offset = checked_u32(end, FdtErrorKind::InvalidOffset, end)?;
+        Ok(())
+    }
 }
 
 /// Shared state machine for property and child iterators (`Start`, `Active`, or
@@ -393,8 +438,12 @@ pub(crate) struct RawSubtreeCursor {
 
 impl RawSubtreeCursor {
     pub(crate) fn new(node_offset: usize) -> Self {
+        Self::from_u32(u32::try_from(node_offset).expect("Fdt should be valid"))
+    }
+
+    pub(crate) const fn from_u32(node_offset: u32) -> Self {
         Self {
-            cursor: RawTokenCursor::new(node_offset),
+            cursor: RawTokenCursor::from_u32(node_offset),
             depth: 0,
             props_allowed: false,
             stopped: false,

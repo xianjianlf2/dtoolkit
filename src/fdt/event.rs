@@ -62,7 +62,7 @@ impl<'a> FdtEventIter<'a> {
     pub(crate) fn new(node: FdtNode<'a>) -> Self {
         Self {
             fdt: node.fdt,
-            cursor: RawSubtreeCursor::new(node.offset),
+            cursor: RawSubtreeCursor::from_u32(node.offset),
         }
     }
 }
