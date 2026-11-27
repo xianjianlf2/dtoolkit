@@ -19,6 +19,7 @@
 pub(crate) mod event;
 pub(crate) mod node;
 pub(crate) mod property;
+pub(crate) mod raw;
 
 use core::ffi::CStr;
 use core::fmt::{self, Debug, Display, Formatter};
@@ -36,6 +37,7 @@ use zerocopy_derive::*;
 pub use self::event::{FdtEvent, FdtEventIter};
 pub use self::node::FdtNode;
 pub use self::property::FdtProperty;
+use self::raw::{RawSubtreeCursor, RawSubtreeEvent};
 use crate::error::{FdtErrorKind, FdtParseError};
 use crate::memreserve::{MemoryReservation, RawMemoryReservation};
 use crate::{Node, Tree};
@@ -238,23 +240,6 @@ pub(crate) enum FdtToken {
     End,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NameValidation {
-    Skip,
-    Relaxed,
-    StrictLength,
-}
-
-impl From<FdtOptions> for NameValidation {
-    fn from(options: FdtOptions) -> Self {
-        if options.strict_name_length {
-            Self::StrictLength
-        } else {
-            Self::Relaxed
-        }
-    }
-}
-
 impl TryFrom<u32> for FdtToken {
     type Error = u32;
 
@@ -337,9 +322,13 @@ impl<'a> Fdt<'a> {
     /// let options = FdtOptions::new().strict_name_length(true);
     /// let fdt = Fdt::with_options(dtb, options).unwrap();
     /// ```
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public API takes options by value"
+    )]
     pub fn with_options(data: &'a [u8], options: FdtOptions) -> Result<Self, FdtParseError> {
         let fdt = Self::new_unchecked(data);
-        fdt.validate(options)?;
+        fdt.validate(&options)?;
         Ok(fdt)
     }
 
@@ -504,7 +493,7 @@ impl<'a> Fdt<'a> {
         unsafe { Self::from_raw_with_options(data, FdtOptions::new()) }
     }
 
-    fn validate(self, options: FdtOptions) -> Result<(), FdtParseError> {
+    fn validate(self, options: &FdtOptions) -> Result<(), FdtParseError> {
         if self.data.len() < size_of::<FdtHeader>() {
             return Err(FdtParseError::new(FdtErrorKind::InvalidLength, 0));
         }
@@ -545,8 +534,8 @@ impl<'a> Fdt<'a> {
             ));
         }
 
-        let max_depth = options.max_depth;
-        let end_offset = self.traverse_node(offset, NameValidation::from(options), max_depth)?;
+        let end_offset =
+            self.validate_structure(offset, options.strict_name_length, options.max_depth)?;
 
         // Check FDT_END
         if self.read_token(end_offset)? != FdtToken::End {
@@ -579,17 +568,13 @@ impl<'a> Fdt<'a> {
         }
     }
 
-    pub(crate) fn skip_props(
-        self,
-        offset: usize,
-        name_validation: NameValidation,
-    ) -> Result<usize, FdtParseError> {
+    pub(crate) fn skip_props(self, offset: usize) -> Result<usize, FdtParseError> {
         let mut offset = offset;
         loop {
             let token = self.read_token(offset)?;
             match token {
                 FdtToken::Prop => {
-                    offset = self.next_property_offset(offset, name_validation)?;
+                    offset = self.next_property_offset(offset)?;
                 }
                 FdtToken::Nop => offset += FDT_TAGSIZE,
                 _ => return Ok(offset),
@@ -597,67 +582,56 @@ impl<'a> Fdt<'a> {
         }
     }
 
-    fn traverse_node(
+    fn validate_structure(
         self,
-        offset: usize,
-        name_validation: NameValidation,
+        start_offset: usize,
+        strict_len: bool,
         max_depth: usize,
     ) -> Result<usize, FdtParseError> {
-        let mut offset = offset;
-        let mut depth = 0;
-        loop {
-            let token = self.read_token(offset)?;
-            match token {
-                FdtToken::BeginNode => {
+        let mut cursor = RawSubtreeCursor::new(start_offset);
+
+        while let Some((event, depth)) = cursor.next_event(self)? {
+            match event {
+                RawSubtreeEvent::BeginNode(node) => {
                     if depth >= max_depth {
-                        return Err(FdtParseError::new(FdtErrorKind::MaxDepthExceeded, offset));
-                    }
-                    depth += 1;
-                    offset += FDT_TAGSIZE;
-                    let end_offset = self.find_string_end(offset)?;
-                    // Validate name
-                    if name_validation != NameValidation::Skip {
-                        let strict_len = name_validation == NameValidation::StrictLength;
-                        let name = self.string_at_offset(offset, Some(end_offset))?;
-                        if depth == 1 {
-                            if !name.is_empty() {
-                                return Err(FdtParseError::new(
-                                    FdtErrorKind::InvalidNodeName,
-                                    offset,
-                                ));
-                            }
-                        } else if name.is_empty()
-                            || !crate::validate::is_valid_node_name(name, strict_len)
-                        {
-                            return Err(FdtParseError::new(FdtErrorKind::InvalidNodeName, offset));
-                        }
-                    }
-                    offset = Self::align_tag_offset(end_offset);
-                    offset = self.skip_props(offset, name_validation)?;
-                }
-                FdtToken::EndNode => {
-                    if depth == 0 {
                         return Err(FdtParseError::new(
-                            FdtErrorKind::BadToken(FDT_END_NODE),
-                            offset,
+                            FdtErrorKind::MaxDepthExceeded,
+                            node.offset(),
                         ));
                     }
-                    depth -= 1;
-                    offset += FDT_TAGSIZE;
+                    let name = core::str::from_utf8(node.name_bytes(self)).map_err(|_| {
+                        FdtParseError::new(FdtErrorKind::InvalidString, node.name_offset())
+                    })?;
                     if depth == 0 {
-                        // End of root node
-                        return Ok(offset);
+                        if !name.is_empty() {
+                            return Err(FdtParseError::new(
+                                FdtErrorKind::InvalidNodeName,
+                                node.name_offset(),
+                            ));
+                        }
+                    } else if name.is_empty()
+                        || !crate::validate::is_valid_node_name(name, strict_len)
+                    {
+                        return Err(FdtParseError::new(
+                            FdtErrorKind::InvalidNodeName,
+                            node.name_offset(),
+                        ));
                     }
                 }
-                FdtToken::Prop => {
-                    return Err(FdtParseError::new(FdtErrorKind::BadToken(FDT_PROP), offset));
+                RawSubtreeEvent::Property(prop) => {
+                    let name = self.string(prop.nameoff() as usize)?;
+                    if !crate::validate::is_valid_property_name(name, strict_len) {
+                        return Err(FdtParseError::new(
+                            FdtErrorKind::InvalidPropertyName,
+                            prop.offset() + FDT_TAGSIZE,
+                        ));
+                    }
                 }
-                FdtToken::Nop => offset += FDT_TAGSIZE,
-                FdtToken::End => {
-                    return Err(FdtParseError::new(FdtErrorKind::BadToken(FDT_END), offset));
-                }
+                RawSubtreeEvent::EndNode => {}
             }
         }
+
+        Ok(cursor.offset())
     }
 
     fn validate_header(self) -> Result<(), FdtParseError> {
@@ -932,31 +906,14 @@ impl<'a> Fdt<'a> {
     }
 
     pub(crate) fn next_sibling_offset(self, offset: usize) -> Result<usize, FdtParseError> {
-        self.traverse_node(offset, NameValidation::Skip, usize::MAX)
+        RawSubtreeCursor::new(offset).end_offset(self)
     }
 
-    pub(crate) fn next_property_offset(
-        self,
-        offset: usize,
-        name_validation: NameValidation,
-    ) -> Result<usize, FdtParseError> {
+    pub(crate) fn next_property_offset(self, offset: usize) -> Result<usize, FdtParseError> {
         let (header, _) = FdtPropertyHeader::ref_from_prefix(self.data_at_offset(offset)?)
             .map_err(|_e| FdtParseError::new(FdtErrorKind::InvalidLength, offset))?;
 
         let len = header.len() as usize;
-        let nameoff = header.nameoff() as usize;
-
-        if name_validation != NameValidation::Skip {
-            let strict_len = name_validation == NameValidation::StrictLength;
-            let name = self.string(nameoff)?;
-            if !crate::validate::is_valid_property_name(name, strict_len) {
-                return Err(FdtParseError::new(
-                    FdtErrorKind::InvalidPropertyName,
-                    offset + FDT_TAGSIZE,
-                ));
-            }
-        }
-
         let prop_offset = offset + size_of::<FdtPropertyHeader>();
         if len > self.data.len() - prop_offset {
             return Err(FdtParseError::new(FdtErrorKind::InvalidLength, prop_offset));
