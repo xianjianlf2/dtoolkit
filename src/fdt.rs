@@ -568,20 +568,6 @@ impl<'a> Fdt<'a> {
         }
     }
 
-    pub(crate) fn skip_props(self, offset: usize) -> Result<usize, FdtParseError> {
-        let mut offset = offset;
-        loop {
-            let token = self.read_token(offset)?;
-            match token {
-                FdtToken::Prop => {
-                    offset = self.next_property_offset(offset)?;
-                }
-                FdtToken::Nop => offset += FDT_TAGSIZE,
-                _ => return Ok(offset),
-            }
-        }
-    }
-
     fn validate_structure(
         self,
         start_offset: usize,

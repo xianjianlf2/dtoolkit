@@ -94,6 +94,21 @@ impl RawProperty {
         self.nameoff
     }
 
+    pub(crate) const fn len(self) -> u32 {
+        self.len
+    }
+
+    /// Updates `len` after an in-place resize (`fdt` is only used in
+    /// `debug_assert!`).
+    pub(crate) fn set_len(&mut self, fdt: Fdt<'_>, new_len: u32) {
+        debug_assert!(
+            self.value_offset()
+                .checked_add(new_len as usize)
+                .is_some_and(|end| end <= fdt.data.len())
+        );
+        self.len = new_len;
+    }
+
     pub(crate) const fn value_offset(self) -> usize {
         self.offset as usize + size_of::<FdtPropertyHeader>()
     }
@@ -169,46 +184,74 @@ impl RawTokenCursor {
         }
     }
 
+    /// Starts right after the `FDT_BEGIN_NODE` tag and name at `node_offset`.
+    pub(crate) fn node_body(fdt: Fdt<'_>, node_offset: usize) -> Result<Self, FdtParseError> {
+        let mut cursor = Self::new(node_offset);
+        cursor.enter_node(fdt)?;
+        Ok(cursor)
+    }
+
     pub(crate) const fn offset(self) -> usize {
         self.offset as usize
     }
 
-    fn peek_inner(self, fdt: Fdt<'_>, props_allowed: bool) -> Result<RawFdtEvent, FdtParseError> {
+    fn advance_past_nops(
+        &mut self,
+        fdt: Fdt<'_>,
+        max_bytes: usize,
+    ) -> Result<(usize, Option<FdtToken>), FdtParseError> {
         let mut offset = self.offset as usize;
-        loop {
-            match fdt.read_token(offset)? {
-                FdtToken::Nop => offset += FDT_TAGSIZE,
-                FdtToken::BeginNode => {
-                    let offset_u32 = checked_u32(offset, FdtErrorKind::InvalidOffset, offset)?;
-                    let name_start = offset + FDT_TAGSIZE;
-                    let end = fdt.find_string_end(name_start)?;
-                    let name_len = end - name_start - 1;
-                    return Ok(RawFdtEvent::BeginNode(RawBeginNode {
-                        offset: offset_u32,
-                        name_len: checked_u32(name_len, FdtErrorKind::InvalidLength, name_start)?,
-                    }));
-                }
-                FdtToken::Prop => {
-                    if !props_allowed {
-                        return Err(FdtParseError::new(FdtErrorKind::BadToken(FDT_PROP), offset));
-                    }
-                    let (header, _) = FdtPropertyHeader::ref_from_prefix(
-                        fdt.data_at_offset(offset)?,
-                    )
-                    .map_err(|_e| FdtParseError::new(FdtErrorKind::InvalidLength, offset))?;
-                    let prop = RawProperty::new(fdt, offset, header.nameoff(), header.len())?;
-                    return Ok(RawFdtEvent::Property(prop));
-                }
-                FdtToken::EndNode => {
-                    let offset_u32 = checked_u32(offset, FdtErrorKind::InvalidOffset, offset)?;
-                    return Ok(RawFdtEvent::EndNode(offset_u32));
-                }
-                FdtToken::End => {
-                    let offset_u32 = checked_u32(offset, FdtErrorKind::InvalidOffset, offset)?;
-                    return Ok(RawFdtEvent::End(offset_u32));
-                }
+        let mut count = 0usize;
+        let mut next_tok = None;
+        while max_bytes - count >= FDT_TAGSIZE {
+            let tok = fdt.read_token(offset)?;
+            if tok != FdtToken::Nop {
+                next_tok = Some(tok);
+                break;
             }
+            offset = offset
+                .checked_add(FDT_TAGSIZE)
+                .ok_or_else(|| FdtParseError::new(FdtErrorKind::InvalidOffset, offset))?;
+            count += FDT_TAGSIZE;
         }
+        self.offset = checked_u32(offset, FdtErrorKind::InvalidOffset, offset)?;
+        Ok((count, next_tok))
+    }
+
+    fn peek_inner(self, fdt: Fdt<'_>, props_allowed: bool) -> Result<RawFdtEvent, FdtParseError> {
+        let mut cur = self;
+        let (_, tok) = cur.advance_past_nops(fdt, usize::MAX)?;
+        let offset = cur.offset();
+        let offset_u32 = cur.offset;
+        match tok.expect("unbounded NOP skip terminates at a non-NOP token") {
+            FdtToken::Nop => unreachable!(),
+            FdtToken::BeginNode => {
+                let name_start = offset + FDT_TAGSIZE;
+                let end = fdt.find_string_end(name_start)?;
+                let name_len = end - name_start - 1;
+                Ok(RawFdtEvent::BeginNode(RawBeginNode {
+                    offset: offset_u32,
+                    name_len: checked_u32(name_len, FdtErrorKind::InvalidLength, name_start)?,
+                }))
+            }
+            FdtToken::Prop => {
+                if !props_allowed {
+                    return Err(FdtParseError::new(FdtErrorKind::BadToken(FDT_PROP), offset));
+                }
+                let (header, _) =
+                    FdtPropertyHeader::ref_from_prefix(fdt.data_at_offset(offset)?)
+                        .map_err(|_e| FdtParseError::new(FdtErrorKind::InvalidLength, offset))?;
+                let prop = RawProperty::new(fdt, offset, header.nameoff(), header.len())?;
+                Ok(RawFdtEvent::Property(prop))
+            }
+            FdtToken::EndNode => Ok(RawFdtEvent::EndNode(offset_u32)),
+            FdtToken::End => Ok(RawFdtEvent::End(offset_u32)),
+        }
+    }
+
+    /// Peeks the next non-`NOP` token without advancing.
+    pub(crate) fn peek(self, fdt: Fdt<'_>) -> Result<RawFdtEvent, FdtParseError> {
+        self.peek_inner(fdt, true)
     }
 
     fn next_inner(
@@ -227,6 +270,38 @@ impl RawTokenCursor {
         self.next_inner(fdt, true)
     }
 
+    /// Skips consecutive `FDT_NOP`s and returns bytes skipped.
+    pub(crate) fn skip_nops(&mut self, fdt: Fdt<'_>) -> Result<usize, FdtParseError> {
+        self.advance_past_nops(fdt, usize::MAX).map(|(n, _)| n)
+    }
+
+    /// Skips up to `max_bytes` of consecutive `FDT_NOP`s and returns bytes
+    /// skipped.
+    pub(crate) fn skip_nops_up_to(
+        &mut self,
+        fdt: Fdt<'_>,
+        max_bytes: usize,
+    ) -> Result<usize, FdtParseError> {
+        self.advance_past_nops(fdt, max_bytes).map(|(n, _)| n)
+    }
+
+    /// Advances past a previously yielded item during mutable iteration.
+    ///
+    /// Relies on mutations never shifting bytes at or before `self.offset`, and
+    /// removals overwriting the tag with at least one `FDT_NOP` (so skipping
+    /// any NOPs means the item was removed; otherwise `skip_present` advances
+    /// past it).
+    pub(crate) fn advance_past_yielded(
+        &mut self,
+        fdt: Fdt<'_>,
+        skip_present: impl FnOnce(&mut Self) -> Result<(), FdtParseError>,
+    ) -> Result<(), FdtParseError> {
+        if self.skip_nops(fdt)? == 0 {
+            skip_present(self)?;
+        }
+        Ok(())
+    }
+
     /// Consumes an `FDT_BEGIN_NODE` (skipping leading `NOP`s) and stops at its
     /// body.
     pub(crate) fn enter_node(&mut self, fdt: Fdt<'_>) -> Result<RawBeginNode, FdtParseError> {
@@ -237,6 +312,72 @@ impl RawTokenCursor {
                 other.offset(),
             )),
         }
+    }
+
+    /// Moves `self` to the next `FDT_PROP` (returning it), or to the first
+    /// non-property token (`Ok(None)`).
+    pub(crate) fn seek_property(
+        &mut self,
+        fdt: Fdt<'_>,
+    ) -> Result<Option<RawProperty>, FdtParseError> {
+        let event = self.peek(fdt)?;
+        let off = event.offset();
+        self.offset = checked_u32(off, FdtErrorKind::InvalidOffset, off)?;
+        if let RawFdtEvent::Property(prop) = event {
+            Ok(Some(prop))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Reads the next `FDT_PROP` and advances past it, or stops at the first
+    /// non-property token.
+    pub(crate) fn next_property(
+        &mut self,
+        fdt: Fdt<'_>,
+    ) -> Result<Option<RawProperty>, FdtParseError> {
+        let prop = self.seek_property(fdt)?;
+        if let Some(prop) = prop {
+            let next = prop.next_offset();
+            self.offset = checked_u32(next, FdtErrorKind::InvalidOffset, next)?;
+        }
+        Ok(prop)
+    }
+}
+
+/// Shared state machine for property and child iterators (`Start`, `Active`, or
+/// `Done`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CursorState {
+    Start(u32),
+    Active(RawTokenCursor),
+    Done,
+}
+
+impl CursorState {
+    pub(crate) fn start(offset: usize) -> Self {
+        Self::Start(u32::try_from(offset).expect("Fdt should be valid"))
+    }
+
+    pub(crate) fn step<T>(
+        &mut self,
+        init: impl FnOnce(usize) -> Result<RawTokenCursor, FdtParseError>,
+        advance: impl FnOnce(&mut RawTokenCursor) -> Result<(), FdtParseError>,
+        yield_next: impl FnOnce(
+            &mut RawTokenCursor,
+        ) -> Result<Option<(T, RawTokenCursor)>, FdtParseError>,
+    ) -> Option<T> {
+        let mut cursor = match core::mem::replace(self, Self::Done) {
+            Self::Start(off) => init(off as usize).expect("Fdt should be valid"),
+            Self::Active(mut c) => {
+                advance(&mut c).expect("Fdt should be valid");
+                c
+            }
+            Self::Done => return None,
+        };
+        let (item, next_cursor) = yield_next(&mut cursor).expect("Fdt should be valid")?;
+        *self = Self::Active(next_cursor);
+        Some(item)
     }
 }
 
